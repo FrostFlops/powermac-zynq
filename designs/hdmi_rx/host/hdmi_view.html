@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<!-- Viewer page of hdmi_view.py (ACZ7015, GPL-3.0): fetches the newest RGB565 frame and draws it with WebGL. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ACZ7015 HDMI input</title>
+<style>
+  body { margin: 0; background: #111; color: #ccc; font: 13px system-ui, sans-serif; }
+  /* one line each, whatever they say: a line that wraps now and then would push the picture down */
+  #bar { padding: 6px 10px; height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  canvas { display: block; margin: 0 auto; max-width: 100vw; max-height: calc(100vh - 32px); image-rendering: pixelated; }
+  #adb { display: none; align-items: center; height: 26px; padding: 0 10px 6px; white-space: nowrap; overflow: hidden; }
+  #adb > * { flex: none; }
+  #adb button { font: inherit; margin-right: 6px; }
+  #adb #adbstate { flex: 1 1 0; min-width: 0; margin-left: 8px; color: #8a8; overflow: hidden; text-overflow: ellipsis; }
+  body.adb canvas { max-height: calc(100vh - 64px); }
+  body.capture #adb #adbstate { color: #fc6; }
+</style>
+</head>
+<body>
+<div id="bar">waiting for frames...</div>
+<div id="adb">
+  <button id="fs" title="full screen: also captures Esc and the Windows keys (hold Esc to leave)">full screen control</button>
+  <button id="pwron" title="pulls the ADB power-on line (PSW) for 0.5 s: switches the Mac on">power on Mac</button>
+  <button id="pwrkey" title="taps the Power key: shut-down dialog when the Mac is running">power key</button>
+  <label title="ADB counts per pixel of PC mouse motion (the Mac adds its own acceleration); kept in this browser">mouse speed
+    <input id="mspeed" type="range" min="-5" max="1" step="0.1" style="vertical-align: middle; width: 140px">
+    <span id="mspeedv"></span></label>
+  <span id="adbstate">click the picture to control the Mac</span>
+</div>
+<canvas id="view" width="16" height="16"></canvas>
+<script>
+const canvas = document.getElementById('view');
+const bar = document.getElementById('bar');
+const gl = canvas.getContext('webgl');
+const vs = 'attribute vec2 p; varying vec2 t; void main() { t = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); gl_Position = vec4(p, 0.0, 1.0); }';
+const fs = 'precision mediump float; varying vec2 t; uniform sampler2D img; uniform float bfg; void main() { vec4 c = texture2D(img, t); gl_FragColor = vec4(c.r, c.g, mix(c.b, c.g, bfg), 1.0); }';
+function shader(kind, src) { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
+gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'p');
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+const bfgLoc = gl.getUniformLocation(prog, 'bfg');
+gl.uniform1f(bfgLoc, 0.0);
+let note = '';
+fetch('/config').then(r => r.json()).then(c => {
+  if (c.blue_from_green) { gl.uniform1f(bfgLoc, 1.0); note += '  blue from green'; }
+  if (c.median > 1) note += '  median of ' + c.median + ' frames';
+}).catch(() => {});
+
+let last = 0, shown = 0, t0 = performance.now();
+async function loop() {
+  for (;;) {
+    try {
+      const r = await fetch('/frame?after=' + last);
+      if (r.status === 200) {
+        const ab = await r.arrayBuffer();
+        const h = new DataView(ab);
+        last = h.getUint32(0, true);
+        const w = h.getUint16(4, true), ht = h.getUint16(6, true), missing = h.getUint32(12, true);
+        if (canvas.width !== w || canvas.height !== ht) { canvas.width = w; canvas.height = ht; gl.viewport(0, 0, w, ht); }
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, ht, 0, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, new Uint16Array(ab, 16, w * ht));
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        shown++;
+        const now = performance.now();
+        if (now - t0 > 1000) {
+          bar.textContent = w + 'x' + ht + '  ' + (shown * 1000 / (now - t0)).toFixed(1) + ' frames/s shown' + note +
+                            (missing ? '  (last frame incomplete: ' + missing + ' bytes missing)' : '');
+          shown = 0; t0 = now;
+        }
+      } else if (r.status !== 204) {
+        bar.textContent = 'error ' + r.status; await new Promise(f => setTimeout(f, 1000));
+      }
+    } catch (e) {
+      bar.textContent = 'viewer not reachable'; await new Promise(f => setTimeout(f, 1000));
+    }
+  }
+}
+loop();
+
+// ---- keyboard and mouse to the Mac through the ADB adapter (hdmi_view.py --adb) ----
+const adbBox = document.getElementById('adb'), adbState = document.getElementById('adbstate');
+let queue = [], posting = false, adbStatus = '';
+function post(events) {
+  return fetch('/input', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(events) });
+}
+async function flush() {
+  if (posting || !queue.length) return;
+  posting = true;
+  const ev = queue; queue = [];
+  try { await post(ev); } catch (e) { adbState.textContent = 'adapter not reachable'; }
+  posting = false;
+}
+function push(ev) {
+  const last = queue[queue.length - 1];
+  if (ev[0] === 'm' && last && last[0] === 'm') { last[1] += ev[1]; last[2] += ev[2]; } else queue.push(ev);
+}
+const captured = () => document.pointerLockElement === canvas;
+let wasCaptured = false;
+// Mouse speed: PC mouse pixels (a 4K screen, a high-dpi mouse) -> ADB counts. Log scale, default 1/8.
+const speedIn = document.getElementById('mspeed'), speedOut = document.getElementById('mspeedv');
+let mouseScale = 0.125;
+function setSpeed(v) {
+  mouseScale = Math.pow(2, v);
+  speedIn.value = v;
+  speedOut.textContent = mouseScale >= 1 ? mouseScale.toFixed(1) : '1/' + (1 / mouseScale).toFixed(1);
+  try { localStorage.setItem('adbMouseSpeed', String(v)); } catch (e) {}
+}
+speedIn.addEventListener('input', () => setSpeed(parseFloat(speedIn.value)));
+setSpeed(parseFloat((() => { try { return localStorage.getItem('adbMouseSpeed'); } catch (e) { return null; } })() ?? '-3'));
+function setupAdb() {
+  adbBox.style.display = 'flex';
+  document.body.classList.add('adb');
+  setInterval(flush, 8);
+  // Heartbeat only while this page controls the Mac: the adapter releases held keys 1.5 s after it stops, and a
+  // page left open must not keep a key alive that a script or a crash left down.
+  setInterval(() => { if (captured()) queue.push(['h']); }, 500);
+  window.addEventListener('pagehide', () => {
+    if (!captured()) return;
+    try { fetch('/input', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: '[["r"]]' }); } catch (e) {}
+  });
+  canvas.addEventListener('click', () => {
+    if (!captured()) {
+      const p = canvas.requestPointerLock({ unadjustedMovement: true });
+      if (p && p.catch) p.catch(() => canvas.requestPointerLock());
+    }
+  });
+  document.getElementById('fs').onclick = async () => {
+    try { await document.documentElement.requestFullscreen(); } catch (e) {}
+    try { if (navigator.keyboard) await navigator.keyboard.lock(); } catch (e) {}
+    canvas.requestPointerLock();
+  };
+  document.getElementById('pwron').onclick = () => post([['p', 500]]);
+  document.getElementById('pwrkey').onclick = () => {
+    post([['k', 'Power', 1]]);
+    setTimeout(() => post([['k', 'Power', 0]]), 300);
+  };
+  document.addEventListener('pointerlockchange', () => {
+    document.body.classList.toggle('capture', captured());
+    if (!captured()) {                       // capture just ended: let go of what this page held
+      if (wasCaptured) { queue.push(['r']); flush(); }
+      if (navigator.keyboard) navigator.keyboard.unlock();
+    }
+    wasCaptured = captured();
+    showState();
+  });
+  window.addEventListener('blur', () => { if (captured()) document.exitPointerLock(); });   // the lock change releases
+  const key = (down) => (e) => {
+    if (!captured()) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    push(['k', e.code, down ? 1 : 0]);
+    flush();
+  };
+  document.addEventListener('keydown', key(true), true);
+  document.addEventListener('keyup', key(false), true);
+  document.addEventListener('mousemove', (e) => {
+    if (captured()) push(['m', e.movementX * mouseScale, e.movementY * mouseScale]);
+  });
+  document.addEventListener('mousedown', (e) => { if (captured()) { e.preventDefault(); push(['b', e.button, 1]); flush(); } });
+  document.addEventListener('mouseup', (e) => { if (captured()) { e.preventDefault(); push(['b', e.button, 0]); flush(); } });
+  document.addEventListener('contextmenu', (e) => { if (captured()) e.preventDefault(); });
+  async function status() {
+    try {
+      const r = await fetch('/adb');
+      const j = await r.json();
+      const s = j.status;
+      adbStatus = s ? ('adapter ' + j.port + ': keyboard ' + s.kb + ', mouse ' + s.ms + ', commands ' + s.cmd +
+                       (s.bus === '0' ? ', ADB line low (Mac off?)' : '') +
+                       (s.hot === '1' ? ', CHIP TOO HOT: receiver off until it has cooled down' : '')) : 'adapter ' + j.port + ': no status';
+    } catch (e) { adbStatus = 'adapter not reachable'; }
+    showState();
+  }
+  setInterval(status, 3000);
+  status();
+}
+function showState() {
+  adbState.textContent = (captured() ? 'controlling the Mac (Esc to stop)' : 'click the picture to control the Mac') +
+                         (adbStatus ? '  |  ' + adbStatus : '');
+  adbState.title = adbState.textContent;           // the line is cut off where the window ends
+}
+fetch('/config').then(r => r.json()).then(c => { if (c.adb) setupAdb(); }).catch(() => {});
+</script>
+</body>
+</html>

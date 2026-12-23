@@ -1,0 +1,5 @@
+__pycache__/
+*.jou
+*.log
+.Xil/
+mac_adb/out/
