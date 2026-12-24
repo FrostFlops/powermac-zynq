@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -478,8 +479,60 @@ def test_viewer_outage():
     board.close()
 
 
+def test_viewer_picture():
+    """A short line makes a frame incomplete; /frame gives single frames, /snapshot.png the median asked for."""
+    board = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    board.bind(('127.0.0.1', 0))
+    link = hdmi_view.Link('127.0.0.1', 1)
+    link.set_size(700, 2)                       # two packets per line: 648 and 52 pixels
+    host = ('127.0.0.1', link.sock.getsockname()[1])
+
+    def frame(number, add, short=()):
+        for line in range(2):
+            px = [(100 * line + x + add) & 0xFFFF for x in range(700)][1 if line in short else 0:]
+            for at in (0, 648):
+                part = px[at:at + 648]
+                board.sendto(struct.pack('>BBHHH', number, 0x48, line, 2 * at, 2 * len(part)) +
+                             struct.pack('<%dH' % len(part), *part), host)
+    want = lambda add: struct.pack('<1400H', *[100 * line + x + add for line in range(2) for x in range(700)])
+    seen = []
+    for n, (add, short) in enumerate([(0, ()), (0, ()), (32, (0, 1)), (0, ()), (0, ())]):
+        frame(n, add, short)
+        if n:
+            seen.append(link.newest_frame(n - 1, 1))
+    missing = [f and f[5] for f in seen]
+    check('viewer: missing bytes per frame', missing == [0, 0, 4, 0], '%r' % missing)
+    check('viewer: complete frames', link.stats['complete_frames'] == 3, '%r' % link.stats)
+    srv = hdmi_view.ThreadingHTTPServer(('127.0.0.1', 0), hdmi_view.make_handler(link))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def get(path):
+        c = http.client.HTTPConnection('127.0.0.1', srv.server_port, timeout=3)
+        c.request('GET', path)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+    st, body = get('/frame?after=0')
+    check('viewer: /frame is the newest single frame', st == 200 and body[16:] == want(0))
+    check('viewer: a bad median is refused', get('/snapshot.png?median=4')[0] == 400 and
+          get('/snapshot.png?median=17')[0] == 400)
+    with link.frame_lock:                       # five frames now, 0 0 32 0 32: single picture and median differ
+        link.frame_count += 1
+        link.frame = (link.frame_count, want(32), 700, 2, 4, 0)
+        link.recent.append((link.frame_count, want(32), 700, 2))
+    one, five = get('/snapshot.png'), get('/snapshot.png?median=5')
+    check('viewer: snapshot single', one == (200, hdmi_view.rgb565_to_png(want(32), 700, 2)))
+    check('viewer: snapshot median', five == (200, hdmi_view.rgb565_to_png(want(0), 700, 2)))
+    srv.shutdown()
+    srv.server_close()
+    link.close()
+    board.close()
+
+
 def main():
     test_viewer_outage()
+    test_viewer_picture()
     test_udp()
     test_reconnect()
     test_table()

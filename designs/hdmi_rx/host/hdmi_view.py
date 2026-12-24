@@ -13,14 +13,16 @@ HTTP endpoints, all on localhost only:
     /                 the viewer
     /frame?after=N    the newest frame: 16 header bytes (number, width, height, packets, missing bytes) + RGB565
     /stats            JSON: frame rate, packets, the FPGA's status (timing, lanes, errors)
-    /snapshot.png     the newest frame as a PNG
+    /snapshot.png     the newest frame as a PNG (?median=N: the median of the last N)
 --check SECONDS runs without the web server and prints the statistics as JSON; --bars also checks every frame
 against a colour-bar test pattern, --png FILE saves the last frame. --blue-from-green shows green in place of
 blue, for a source whose blue lane (lane 0) cannot be decoded: right for grey pictures, wrong for colour.
---median N (odd, 3..15, needs numpy) shows the per-pixel median of the last N frames, for each colour on its own:
+--median N (odd, 3..15) shows the per-pixel median of the last N frames, for each colour on its own:
 on a still picture it removes the word errors of a marginal link, which change from frame to frame (the
 VGA-to-HDMI converter of 2026-12-18 through hdmi_osrx: about 11 % of the pixels per frame), at the price of
-N frames of lag and smeared motion. /frame, /snapshot.png and --png then give the median.
+N frames of lag and smeared motion. The page computes it on the graphics card and has a menu for N (kept in the
+browser; --median is what it starts with until something was chosen there). /frame always gives single frames;
+/snapshot.png (or /snapshot.png?median=N) and --png give the median, computed here with numpy.
 Requests whose Host header is not this server (DNS rebinding) are refused.
 --adb [PORT] also opens the ADB adapter (an Arduino Uno with mac_adb/fw/main_uno.c on the Mac's ADB port, or with
 "--adb fpga" the one in the Zynq that sends this picture; see mac_adb/README.md): click the picture and the PC's keyboard and mouse go to the Mac (pointer lock; Esc or
@@ -48,6 +50,7 @@ from urllib.parse import parse_qs, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADB_HOST = os.path.normpath(os.path.join(HERE, '..', '..', '..', 'mac_adb', 'host'))
 MAX_W, MAX_H = 2048, 1536
+MAX_MEDIAN = 15
 
 
 def command(code, arg=0, size=0):
@@ -91,12 +94,11 @@ class Link:
         self.status_raw, self.status_seq = None, 0
         self.check_bars = check_bars
         self.bar_words = None
-        self.median_n = 1
-        self.recent = collections.deque(maxlen=1)  # (number, data, width, height) of the last median_n frames
-        self.median_lock = threading.Lock()
-        self.median_cache = None                    # (number, data) of the last median computed
+        self.median_n = 1                   # of newest_view; the page has its own
+        self.recent = collections.deque(maxlen=MAX_MEDIAN)  # (number, data, width, height) of the last frames
         self.stats = {'frames': 0, 'complete_frames': 0, 'incomplete_frames': 0, 'packets': 0, 'bad_packets': 0,
-                      'late_packets': 0, 'fps': 0.0, 'mbit_s': 0.0, 'bar_frames_checked': 0, 'bar_wrong_pixels': 0}
+                      'late_packets': 0, 'fps': 0.0, 'mbit_s': 0.0,
+                      'bar_frames_checked': 0, 'bar_wrong_pixels': 0}
         self.running = True
         self.video = False
         threading.Thread(target=self._receive, daemon=True).start()
@@ -217,27 +219,19 @@ class Link:
                 self.frame_lock.wait(wait)
             return self.frame if self.frame and self.frame[0] > after else None
 
-    def set_median(self, n):
-        with self.frame_lock:
-            self.median_n = n
-            self.recent = collections.deque(maxlen=n)
-
-    def newest_view(self, after, wait=1.0):
-        """newest_frame, or with --median the per-pixel median of the last frames of the same size."""
+    def newest_view(self, after, wait=1.0, median=None):
+        """newest_frame, or the per-pixel median of the last frames of the same size (default: --median)."""
         frame = self.newest_frame(after, wait)
-        if frame is None or self.median_n <= 1:
+        n = median or self.median_n
+        if frame is None or n <= 1:
             return frame
         number, data, width, height, packets, missing = frame
-        with self.median_lock:
-            if self.median_cache and self.median_cache[0] == number:
-                return (number, self.median_cache[1], width, height, packets, missing)
-            with self.frame_lock:
-                group = [d for n, d, w, h in self.recent if w == width and h == height and n <= number]
-            use = len(group) if len(group) % 2 else len(group) - 1     # an odd number: the median is a sample
-            if use >= 3:
-                data = median565(group[-use:])
-            self.median_cache = (number, data)
-            return (number, data, width, height, packets, missing)
+        with self.frame_lock:
+            group = [d for i, d, w, h in self.recent if w == width and h == height and i <= number][-n:]
+        use = len(group) if len(group) % 2 else len(group) - 1         # an odd number: the median is a sample
+        if use >= 3:
+            data = median565(group[-use:])
+        return (number, data, width, height, packets, missing)
 
     def status(self, tries=4):
         for _ in range(tries):
@@ -253,6 +247,10 @@ class Link:
         self.running = False
         self._send(command(6))
         self.sock.close()
+
+
+def valid_median(n):
+    return 1 <= n <= MAX_MEDIAN and n % 2 == 1
 
 
 def median565(frames):
@@ -374,7 +372,7 @@ def make_handler(link, blue_from_green=False, adb=None):
                     with open(os.path.join(HERE, 'hdmi_view.html'), 'rb') as handle:
                         self.reply(200, handle.read(), 'text/html; charset=utf-8')
                 elif url.path == '/frame':
-                    frame = link.newest_view(int(query.get('after', ['0'])[0]))
+                    frame = link.newest_frame(int(query.get('after', ['0'])[0]))
                     if frame is None:
                         self.reply(204, b'')
                     else:
@@ -393,7 +391,11 @@ def make_handler(link, blue_from_green=False, adb=None):
                 elif url.path == '/stats':
                     self.reply(200, {'host': link.stats, 'fpga': link.status()})
                 elif url.path == '/snapshot.png':
-                    frame = link.newest_view(0, wait=2.0)
+                    n = int(query.get('median', ['0'])[0])
+                    if n and not valid_median(n):
+                        self.reply(400, {'error': 'median takes 1 or an odd number up to %d' % MAX_MEDIAN})
+                        return
+                    frame = link.newest_view(0, wait=2.0, median=n)
                     if frame is None:
                         self.reply(503, {'error': 'no frame yet'})
                     else:
@@ -446,8 +448,8 @@ def main():
     parser.add_argument('--blue-from-green', action='store_true',
                         help='show green in place of blue (a source whose lane 0 cannot be decoded)')
     parser.add_argument('--median', type=int, default=1, metavar='N',
-                        help='show the per-pixel median of the last N frames (odd, 3..15; needs numpy): removes '
-                             'word errors that change from frame to frame on a still picture')
+                        help='show the per-pixel median of the last N frames (odd, 3..15): removes word errors that '
+                             'change from frame to frame on a still picture; the page has a menu for it')
     parser.add_argument('--adb', nargs='?', const='auto', metavar='PORT',
                         help='open the ADB adapter (serial port; "fpga": the one in the Zynq; nothing: the Uno is '
                              'looked for) and let the page send the '
@@ -456,13 +458,13 @@ def main():
                         help="what the PC's Alt keys are on the Mac (the Windows keys are the other one)")
     parser.add_argument('--mouse-scale', type=float, default=1.0, help='ADB counts per pixel of mouse motion')
     args = parser.parse_args()
-    if args.median != 1:
-        if args.median < 3 or args.median > 15 or args.median % 2 == 0:
-            parser.error('--median takes an odd number from 3 to 15')
+    if not valid_median(args.median):
+        parser.error('--median takes an odd number from 3 to %d' % MAX_MEDIAN)
+    if args.median > 1 and args.png:
         try:
             import numpy  # noqa: F401
         except ImportError:
-            parser.error('--median needs numpy (pip install numpy)')
+            parser.error('--median with --png needs numpy (pip install numpy)')
     adb = None
     if args.adb:
         if args.adb == 'fpga':
@@ -475,7 +477,7 @@ def main():
         print('ADB adapter on %s: %s' % (adb.port, 'keyboard %s, mouse %s (address,handler,SRQ)' % (
             st.get('kb'), st.get('ms')) if st else 'no status'), flush=True)
     link = Link(args.fpga, max(1, min(15, args.every)), check_bars=args.bars)
-    link.set_median(args.median)
+    link.median_n = args.median
     try:
         st = link.status()
         if st is None:

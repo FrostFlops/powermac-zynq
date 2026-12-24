@@ -10,6 +10,7 @@
 // and in 1 % a 6-sample one 8 samples after it. After the first checks the clock pair carries, for 800 pixels, a
 // square wave of 1.9 periods (a disturbed clock, as while the converter's supply was changed on 2026-12-19: the average
 // period follows it and then rejects every other real edge, until the watchdog restarts it).
+// Some of the preambles are damaged, as the cable of 2026-12-22 does it: see fw1 / fw2 below.
 // Checks: all lanes align, every active pixel of three frames decodes to its position (red = x, green = y,
 // blue = x + 2y), neither islands nor guard bands count as video, vid_measure gives the timing, short glitches
 // never count as edges and long ones are rejected, no word is invalid; after the disturbance the front end
@@ -133,11 +134,14 @@ module tb_osrx;
                 fw2[p] = enc(1'b0, 2'b01, 8'd0, 2);
                 // every third line with a preamble that a cable has damaged (seen on 2026-12-22): only its first 3 words
                 // are still tokens, 1 on lane 2; the island must not be taken for a picture all the same
-                if (y % 3 == 1 && x >= ISL + 3) begin
+                if (y % 3 == 1 && y < VT - 2 && x >= ISL + 3) begin
                     fw0[p] = terc4(4'd8);
                     fw1[p] = terc4(4'd4);
                 end
-                if (y % 3 == 1 && x >= ISL + 1) fw2[p] = terc4(4'd4);
+                if (y % 3 == 1 && y < VT - 2 && x >= ISL + 1) fw2[p] = terc4(4'd4);
+                // only the last token gone, and only on lane 2 (2026-12-23): lane 2 then seems to be a word early. In
+                // the last two blank lines, and after line 9: the deskew must not learn from islands
+                if ((y >= VT - 2 || y == 9) && x == ISL + 7) fw2[p] = terc4(4'd4);
             end else if (x == ISL + 8 || x == ISL + 9 || x == ISL + 42 || x == ISL + 43) begin  // island guard
                 fw0[p] = terc4({2'b11, vs_, hs_});
                 fw1[p] = GB1;
@@ -149,6 +153,7 @@ module tb_osrx;
             end else if (vpre && x >= HT - 10 && x < HT - 2) begin      // video preamble: CTL0 = 1, CTL2 = 0
                 fw1[p] = enc(1'b0, 2'b01, 8'd0, 1);
                 fw2[p] = enc(1'b0, 2'b00, 8'd0, 2);
+                if (y == 8 && x == HT - 3) fw2[p] = terc4(4'd4);         // once before a picture line, too
             end else if (vpre && x >= HT - 2) begin                     // video guard band
                 fw0[p] = GB0;
                 fw1[p] = GB1;

@@ -156,7 +156,10 @@ class Source:
         i = self.dec.info
         return {'width': i.get('width', 0), 'height': i.get('height', 0), 'pixel_mhz': i.get('pixel_mhz') or 0.0}
 
-    def newest_view(self, after, wait=1.0):
+    def newest_view(self, after, wait=1.0, median=None):     # single pictures only: the page has its own median
+        return self.newest_frame(after, wait)
+
+    def newest_frame(self, after, wait=1.0):
         end = time.time() + wait
         while True:
             v = self.dec.view

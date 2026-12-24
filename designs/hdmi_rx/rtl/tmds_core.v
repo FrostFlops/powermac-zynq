@@ -1,8 +1,9 @@
 // The logic part of the TMDS receiver, without primitives (simulated by sim/tb_tmds_core.v): per lane
 // tmds_align (IDELAY tap and bit offset) and tmds_decode, then a deskew that delays the lanes so that their de
 // edges meet the latest lane (0..7 pixels). The skews are measured once per line from the rising edges of de,
-// against lane 1 (green, never the sync lane); a lane whose skew comes out beyond +-3 pixels, or differs from the
-// previous line, is taken as broken and left out (so the delays of the good lanes stay put). de comes from the lanes
+// against lane 1 (green, never the sync lane), at lines of the picture only (DE_MIN); a new skew counts when it is
+// within +-3 pixels and the same in two lines, until then a lane keeps the one it had (0 at first, and for a lane that
+// cannot be decoded). de comes from the lanes
 // that read their control tokens (a broken lane, lane 0 of the converter of 2026-12-18, drops out), knows HDMI data
 // islands and guard bands, and goes through a run filter, so that word errors do not cut the picture into pieces.
 // Part of the ACZ7015 repository, GPL-3.0.
@@ -19,7 +20,8 @@ module tmds_core #(
     // 22 words more delay on every lane. 0: conf is not used.
     parameter integer CORRECT = 0,
     parameter integer FLOOR_LOG2 = 0,               // see tmds_align
-    parameter integer DE_MIN = 0                    // de shorter than this many words is no picture (0: no such rule)
+    parameter integer DE_MIN = 0                    // de shorter than this many words is no picture (0: no such rule),
+                                                    // and tells nothing about the skew of the lanes
 ) (
     input  wire        clk,                         // pixel clock, or the sampler's word clock
     input  wire        ce,                          // a new word on raw (1 with the MMCM receiver)
@@ -100,8 +102,8 @@ module tmds_core #(
     reg  [7:0] p0 = 8'd0, p2 = 8'd0;                 // the skews of the line before
     wire ok0 = (s0 >= -9'sd3) && (s0 <= 9'sd3) && (skew0 == p0);
     wire ok2 = (s2 >= -9'sd3) && (s2 <= 9'sd3) && (skew2 == p2);
-    wire signed [8:0] u0 = ok0 ? s0 : 9'sd0;
-    wire signed [8:0] u2 = ok2 ? s2 : 9'sd0;
+    reg  signed [8:0] u0 = 9'sd0, u2 = 9'sd0;       // in use
+    reg  [7:0] run1 = 8'd0;                         // words since lane 1 left the blanking, up to 255
     // the latest lane: lane 1 is at 0
     wire signed [8:0] smax = (u0 > u2) ? ((u0 > 0) ? u0 : 9'sd0) : ((u2 > 0) ? u2 : 9'sd0);
     function [2:0] clamp7(input signed [8:0] x);
@@ -113,12 +115,18 @@ module tmds_core #(
         if (d_de[0] && !de_q[0]) r0 <= tick;
         if (d_de[1] && !de_q[1]) r1 <= tick;
         if (d_de[2] && !de_q[2]) r2 <= tick;
-        if (!d_de[1] && de_q[1]) begin             // end of a line of lane 1: the others have risen by now
+        run1 <= !d_de[1] ? 8'd0 : (run1 == 8'd255) ? run1 : run1 + 8'd1;
+        // End of a line of lane 1: the others have risen by now. Data islands do not count: a cable that destroys the
+        // last token of their preamble on one lane has it seem a word early there. Learned from the islands of the last
+        // two blank lines, that put red one pixel late in line 0 of every fourth frame (2026-12-23).
+        if (!d_de[1] && de_q[1] && run1 >= DE_MIN) begin
             skew0 <= r0 - r1;
             skew2 <= r2 - r1;
             p0 <= skew0;
             p2 <= skew2;
         end
+        if (ok0) u0 <= s0;
+        if (ok2) u2 <= s2;
         dly0 <= clamp7(smax - u0);
         dly1 <= clamp7(smax);
         dly2 <= clamp7(smax - u2);

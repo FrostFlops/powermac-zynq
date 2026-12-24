@@ -1,5 +1,6 @@
 <!DOCTYPE html>
-<!-- Viewer page of hdmi_view.py (ACZ7015, GPL-3.0): fetches the newest RGB565 frame and draws it with WebGL. -->
+<!-- Viewer page of hdmi_view.py (ACZ7015, GPL-3.0): fetches the newest RGB565 frame and draws it, or the median of the
+     last frames, with WebGL 2. -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -7,7 +8,10 @@
 <style>
   body { margin: 0; background: #111; color: #ccc; font: 13px system-ui, sans-serif; }
   /* one line each, whatever they say: a line that wraps now and then would push the picture down */
-  #bar { padding: 6px 10px; height: 18px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #bar { display: flex; align-items: center; padding: 4px 10px; height: 22px; white-space: nowrap; }
+  #bar label { flex: none; margin-right: 12px; }
+  #bar select { font: inherit; }
+  #info { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   canvas { display: block; margin: 0 auto; max-width: 100vw; max-height: calc(100vh - 32px); image-rendering: pixelated; }
   #adb { display: none; align-items: center; height: 26px; padding: 0 10px 6px; white-space: nowrap; overflow: hidden; }
   #adb > * { flex: none; }
@@ -18,7 +22,11 @@
 </style>
 </head>
 <body>
-<div id="bar">waiting for frames...</div>
+<div id="bar">
+  <label title="shows the median of the last frames for every pixel: takes out speckle that changes from frame to frame; moving things lag and smear with many frames (kept in this browser)">noise filter
+    <select id="median"><option value="1">off</option></select></label>
+  <span id="info">waiting for frames...</span>
+</div>
 <div id="adb">
   <button id="fs" title="full screen: also captures Esc and the Windows keys (hold Esc to leave)">full screen control</button>
   <button id="pwron" title="pulls the ADB power-on line (PSW) for 0.5 s: switches the Mac on">power on Mac</button>
@@ -31,36 +39,109 @@
 <canvas id="view" width="16" height="16"></canvas>
 <script>
 const canvas = document.getElementById('view');
-const bar = document.getElementById('bar');
-const gl = canvas.getContext('webgl');
-const vs = 'attribute vec2 p; varying vec2 t; void main() { t = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); gl_Position = vec4(p, 0.0, 1.0); }';
-const fs = 'precision mediump float; varying vec2 t; uniform sampler2D img; uniform float bfg; void main() { vec4 c = texture2D(img, t); gl_FragColor = vec4(c.r, c.g, mix(c.b, c.g, bfg), 1.0); }';
-function shader(kind, src) { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+const bar = document.getElementById('info');
+const gl = canvas.getContext('webgl2');
+if (!gl) { bar.textContent = 'this browser gives no WebGL 2'; throw new Error('no WebGL 2'); }
+// The last MAX_N frames are layers of one texture, as the 16-bit words they arrive in. The median of n frames comes
+// from halving the range of values: in each of 6 steps (green has 6 bits) it lies in the upper half when no more than
+// n / 2 of the n values lie below that half. All three colours at once, no sorting.
+const MAX_N = 15;
+const vs = `#version 300 es
+in vec2 p;
+void main() { gl_Position = vec4(p, 0.0, 1.0); }`;
+const fs = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp usampler2DArray;
+uniform usampler2DArray img;
+uniform int n, newest, height;
+uniform float bfg;
+out vec4 colour;
+uvec3 rgb(ivec2 at, int layer) {
+  uint w = texelFetch(img, ivec3(at, layer), 0).r;
+  return uvec3(w >> 11, (w >> 5) & 63u, w & 31u);
+}
+void main() {
+  ivec2 at = ivec2(int(gl_FragCoord.x), height - 1 - int(gl_FragCoord.y));
+  uvec3 m = rgb(at, newest);
+  if (n > 1) {
+    uvec3 v[${MAX_N}];
+    for (int i = 0; i < n; i++) v[i] = rgb(at, (newest - i + ${MAX_N}) % ${MAX_N});
+    m = uvec3(0u);
+    for (int bit = 5; bit >= 0; bit--) {
+      uvec3 upper = m + (1u << uint(bit));
+      ivec3 below = ivec3(0);
+      for (int i = 0; i < n; i++) below += ivec3(lessThan(v[i], upper));
+      m += uvec3(lessThanEqual(below, ivec3(n / 2))) << uint(bit);
+    }
+  }
+  vec3 c = vec3(m) / vec3(31.0, 63.0, 31.0);
+  colour = vec4(c.rg, mix(c.b, c.g, bfg), 1.0);
+}`;
+function shader(kind, src) {
+  const s = gl.createShader(kind);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { bar.textContent = 'shader: ' + gl.getShaderInfoLog(s); throw new Error(bar.textContent); }
+  return s;
+}
 const prog = gl.createProgram();
 gl.attachShader(prog, shader(gl.VERTEX_SHADER, vs));
 gl.attachShader(prog, shader(gl.FRAGMENT_SHADER, fs));
 gl.linkProgram(prog);
 gl.useProgram(prog);
-const buf = gl.createBuffer();
-gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
 const loc = gl.getAttribLocation(prog, 'p');
 gl.enableVertexAttribArray(loc);
 gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-const tex = gl.createTexture();
-gl.bindTexture(gl.TEXTURE_2D, tex);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
-const bfgLoc = gl.getUniformLocation(prog, 'bfg');
-gl.uniform1f(bfgLoc, 0.0);
+const uni = (name) => gl.getUniformLocation(prog, name);
+const nLoc = uni('n'), newestLoc = uni('newest'), heightLoc = uni('height'), bfgLoc = uni('bfg');
+let tex = null, newest = 0, have = 0;          // layer of the last frame, frames of this size so far
+
+// ---- the menu: what was chosen here before, else what --median says
+const medianIn = document.getElementById('median');
+for (let n = 3; n <= MAX_N; n += 2) medianIn.add(new Option(n + ' frames', n));
+let median = 1;
+function setMedian(n) { median = n; medianIn.value = String(n); }
+const okMedian = (n) => n >= 1 && n <= MAX_N && n % 2 === 1;
+const kept = parseInt((() => { try { return localStorage.getItem('hdmiMedian'); } catch (e) { return null; } })());
+if (okMedian(kept)) setMedian(kept);
+medianIn.addEventListener('change', () => {
+  setMedian(parseInt(medianIn.value));
+  try { localStorage.setItem('hdmiMedian', String(median)); } catch (e) {}
+  medianIn.blur();                             // the keyboard belongs to the Mac, not to the menu
+  if (have) draw();
+});
 let note = '';
 fetch('/config').then(r => r.json()).then(c => {
-  if (c.blue_from_green) { gl.uniform1f(bfgLoc, 1.0); note += '  blue from green'; }
-  if (c.median > 1) note += '  median of ' + c.median + ' frames';
+  if (c.blue_from_green) { gl.uniform1f(bfgLoc, 1.0); note = '  blue from green'; }
+  if (!okMedian(kept) && okMedian(c.median)) setMedian(c.median);
 }).catch(() => {});
+
+function draw() {
+  const most = Math.min(median, have);
+  gl.uniform1i(nLoc, most % 2 ? most : most - 1);           // odd, so that the median is one of the values
+  gl.uniform1i(newestLoc, newest);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+function addFrame(w, ht, words) {
+  if (!tex || canvas.width !== w || canvas.height !== ht) {
+    canvas.width = w; canvas.height = ht;
+    gl.viewport(0, 0, w, ht);
+    gl.uniform1i(heightLoc, ht);
+    if (tex) gl.deleteTexture(tex);
+    tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R16UI, w, ht, MAX_N);
+    have = 0;
+  }
+  newest = (newest + 1) % MAX_N;
+  have = Math.min(have + 1, MAX_N);
+  gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, newest, w, ht, 1, gl.RED_INTEGER, gl.UNSIGNED_SHORT, words);
+}
 
 let last = 0, shown = 0, t0 = performance.now();
 async function loop() {
@@ -72,9 +153,8 @@ async function loop() {
         const h = new DataView(ab);
         last = h.getUint32(0, true);
         const w = h.getUint16(4, true), ht = h.getUint16(6, true), missing = h.getUint32(12, true);
-        if (canvas.width !== w || canvas.height !== ht) { canvas.width = w; canvas.height = ht; gl.viewport(0, 0, w, ht); }
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, w, ht, 0, gl.RGB, gl.UNSIGNED_SHORT_5_6_5, new Uint16Array(ab, 16, w * ht));
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        addFrame(w, ht, new Uint16Array(ab, 16, w * ht));
+        draw();
         shown++;
         const now = performance.now();
         if (now - t0 > 1000) {

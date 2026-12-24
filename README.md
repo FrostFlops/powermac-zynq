@@ -19,11 +19,12 @@ A Power Macintosh 6500/275 used from a PC. A Zynq-7015 board receives the Mac's 
 
 ## Status and limits
 
-This is a setup that works on one bench: one Mac, one converter, one board, one HDMI cable. The figures below were measured on 2026-12-22 with build 800CCD82 of the private repository this one was cut from.
+This is a setup that works on one bench: one Mac, one converter, one board, one HDMI cable. The pixel errors below were measured on 2026-12-22 with build 800CCD82 of the private repository this one was cut from, the frame counts on 2026-12-24 with build B1E72A9C (the present sources).
 
 - Mac video mode: 800x600 at 75 Hz (74.3 Hz measured), TMDS clock 49.01 MHz, HDMI mode.
-- Wrong pixels per single frame, against the median of 29 frames of a still picture: 0.22 / 0.02 / 0.01 % (red / green / blue). The viewer's `--median` option removes errors that change from frame to frame.
-- 2 to 15 % of the frames lack a line. The share depends on how the converter started. The cause is not known.
+- Wrong pixels per single frame, against the median of 29 frames of a still picture: 0.22 / 0.02 / 0.01 % (red / green / blue). The viewer's noise filter (a median over the last frames) removes errors that change from frame to frame.
+- 74 frames per second reach the PC (576 Mbit/s), in 32 seconds 2382 of 2383 complete. The browser page showed 73.7 per second with the median of 5 frames (2026-12-23). When other programs keep all cores of the PC busy, it loses packets.
+- 2 lines in 931 frames came one pixel short. Before the correction of 2026-12-23 it was about one in three frames, with red one pixel late in that line: the receiver had also measured the alignment of its three lanes at the data islands, whose preambles this cable damages.
 - The chip runs at about 88 to 90 °C without a heat sink. The PS program of `osrx_boot` switches the receiver off above 100 °C and on again below 85 °C. Nothing guards the chip when that program is not running.
 - The weights of the echo canceller fit one TMDS clock (49.01 MHz, this card's 800x600 at 75 Hz) and one cable. Another video mode or another cable needs new captures and new training. More than 1/32 away from that clock the canceller stays off.
 - TMDS clocks of 25 to 75 MHz only.
@@ -54,10 +55,10 @@ Program on the ARM core (bare metal, standalone BSP), which serves the ADB bus a
 ## Running
 
 ```
-python designs/hdmi_rx/host/hdmi_view.py --every 2 --median 5 --adb fpga
+python designs/hdmi_rx/host/hdmi_view.py --every 1 --median 5 --adb fpga
 ```
 
-and open http://localhost:8641/. `--every 2` sends every other frame, `--median 5` shows the per-pixel median of the last five frames, `--adb fpga` uses the adapter in the Zynq (leave it out for the picture only). Click the picture to give the Mac the keyboard and mouse. Python 3; `numpy` for `--median`, training and the tests, `pyserial` for the serial port of the Uno.
+and open http://localhost:8641/. `--every 1` sends every frame (`--every 2`, every other one, halves the load on network and PC), `--median 5` starts the page with the per-pixel median of the last five frames, `--adb fpga` uses the adapter in the Zynq (leave it out for the picture only). The page has a menu for the number of frames (off, 3 to 15; it remembers the choice) and computes the median on the graphics card, so the browser needs WebGL 2. Click the picture to give the Mac the keyboard and mouse. Python 3; `numpy` for the median in `/snapshot.png`, training and the tests, `pyserial` for the serial port of the Uno.
 
 The FPGA is at 192.168.1.50, UDP port 5000, netmask 255.255.255.0, and takes commands only from its own subnet: parameters in `designs/hdmi_rx/rtl/hdmi_eth.v`, and `--fpga` in the viewer. It sends to whichever program asked last, so run one viewer at a time.
 
